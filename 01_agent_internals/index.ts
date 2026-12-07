@@ -7,10 +7,8 @@ import { ToolsRegistry } from "./tools";
 import { z } from "zod";
 import type { StopReason, ToolContext } from "./types";
 import { askApproval, isReadOnly, logData } from "./utils";
-import {
-  clearStaleToolOutputsForACall,
-} from "./context/utils";
-import { InputItems } from "openai/resources/responses.js";
+import { clearStaleToolOutputsForACall } from "./context/utils";
+import { loadInstructionFiles } from "../02_agent_memory/utils/memory";
 
 const client = new OpenAI({
   maxRetries: 0,
@@ -37,7 +35,11 @@ const sleep = (milliseconds: number) => {
   return new Promise((res, _) => setTimeout(res, milliseconds));
 };
 
-export async function withRetry<T>(fn: () => Promise<T>, retries = 3, baseMs = 500) {
+export async function withRetry<T>(
+  fn: () => Promise<T>,
+  retries = 3,
+  baseMs = 500,
+) {
   let attempts = 0;
   while (attempts < retries) {
     try {
@@ -124,9 +126,22 @@ async function callTool(
   }
 }
 
-const systemPrompt = `You are a coding agent with a Linux sandbox. Your working directory is /workspace.
+let systemPrompt = `You are a coding agent with a Linux sandbox. Your working directory is /workspace.
 Use write_file to create or change files. Use bash only to run commands (node, ls, cat, tests).
 Verify your work by running it. If something fails twice the same way, change your approach.`;
+
+const agentInstructions = await loadInstructionFiles("agent.md");
+
+const agentInstructionsMapped: string[] = agentInstructions.map((fileIns) => {
+  return `
+    This is an agent instuction coming from file ${fileIns.path}, the instructions are: ${fileIns.content}
+  `;
+});
+
+
+agentInstructionsMapped.map((stringIns) => {
+  systemPrompt += stringIns
+});
 
 // sandbox functions to run isolated environments
 function createSandbox(opts: { networkAllow: boolean }) {
@@ -134,6 +149,8 @@ function createSandbox(opts: { networkAllow: boolean }) {
   const name = `agent-sandbox-${id}`;
   const workspace = path.resolve("workspaces", id);
   mkdirSync(workspace, { recursive: true });
+
+  console.log("starting the sandbox...");
 
   const r = spawnSync(
     DOCKER,
@@ -166,6 +183,9 @@ function createSandbox(opts: { networkAllow: boolean }) {
 
   if (r.status !== 0)
     throw new Error(`Sandbox failed to start: ${r.stderr || r.error?.message}`);
+
+  console.log("done creating the sanbox...");
+  
   return { name, workspace };
 }
 
@@ -258,7 +278,6 @@ async function runAgent(userQuery: string, sandboxName: string) {
         ? turnStarts[turnStarts.length - preserveInputItems]
         : 0;
 
-
     if (cutoffIndex == undefined) {
       return `ERROR: no cutoff index, the input compaction may fail`;
     }
@@ -332,7 +351,7 @@ const sandbox = createSandbox({
 });
 try {
   const answer = await runAgent(
-    "start a vite project with react and tailwind, add express server with node js runtime and initialise mongo db environment too. Baiscally a MERN stack project. also keep the env vars required in .env.example of the root repo and keep the repo name as tiwin and setup the project inside that repo only.",
+    "write a function that takes age from user in the CLI and says you are eligible if age is > 18 and not otherwise",
     sandbox.name,
   );
   logData("runAgent/response", answer);
