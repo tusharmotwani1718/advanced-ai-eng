@@ -226,10 +226,27 @@ async function runAgent(userQuery: string, sandboxName: string) {
     tokensUsed += response.usage?.total_tokens ?? 0;
     if (tokensUsed > MAX_TOKENS) stop("max_turns");
 
-    // mark the length where each model turn begins
+    // mark the length where each model turn begins. after this length each time the model response is added to the context.
+
+    /*
+     If turnStarts array looks like this:
+     [25, 152, 290, ...]
+     that means that the first model response is stored after 25 characters in the input array.
+
+     input: [
+     {role: "", content: ""}
+     ...
+     ]
+
+     from 25th character in the input array, the first model response starts
+     from 152th character in the input array, the model's second response starts
+     from 290th character in the input array, the model's third response starts
+     and so on.
+    */
+
     turnStarts.push(input.length);
 
-    // add the model response of each turn to the context
+    // add the model response of each turn to the context, after the turnStarts value, the model response is added to the context.
     input.push(
       ...(response.output as OpenAI.Responses.ResponseInput as InputItem[]),
     );
@@ -288,6 +305,7 @@ async function runAgent(userQuery: string, sandboxName: string) {
       }
     }
 
+    // execute the tool calls and add the output to the context
     toolCalls.forEach((tc, i) => {
       const key = `${tc.name}:${tc.arguments}`;
       const count = (toolCallCounts.get(key) ?? 0) + 1;
