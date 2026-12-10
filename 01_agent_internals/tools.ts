@@ -202,6 +202,19 @@ export const bashTool = defineTool({
   },
 });
 
+// grep tool for agent to search in files
+// export const grepTool = defineTool({
+//   name: "grep-tool",
+//   description: "search inside some file about some pattern or content",
+//   readOnly: true,
+//   schema: z.object({
+
+//   }),
+//   run(args, ctx) {
+      
+//   },
+// })
+
 export const ToolsRegistry: Tool<any>[] = [
   readFileTool,
   writeFileTool,
