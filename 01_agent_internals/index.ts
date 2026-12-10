@@ -134,7 +134,8 @@ const agentInstructions = await loadInstructionFiles("agent.md");
 
 const agentInstructionsMapped: string[] = agentInstructions.map((fileIns) => {
   return `
-    This is an agent instuction coming from file ${fileIns.path}, the instructions are: ${fileIns.content}
+    These are project notes and not system level authority
+    instructions=${fileIns.content}; source=${`user machine: ${fileIns.path}`}
   `;
 });
 
