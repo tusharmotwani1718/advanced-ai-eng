@@ -1,6 +1,10 @@
 import OpenAI from "openai";
 import { withRetry } from "../../01_agent_internals/index";
 import { logData } from "../../01_agent_internals/utils";
+import {
+  addMessage,
+  getMessages,
+} from "../ai_chatbot/database/src/messages_crud";
 
 const client = new OpenAI({
   maxRetries: 0,
@@ -14,13 +18,25 @@ process.on("SIGINT", () => {
   controller.abort();
 }); // Ctrl+C
 
-async function runAgent(userQuery: string, sandboxName: string) {
-  let input: OpenAI.Responses.ResponseInput = [
+async function runAgent(userQuery: string) {
+  let dbMessages = await getMessages();
+
+  console.log("fetched db messages...");
+  console.log(dbMessages);
+
+  let input: OpenAI.Responses.ResponseInput = dbMessages;
+
+  input.push({
+    role: "user",
+    content: userQuery,
+  });
+
+  addMessage([
     {
       role: "user",
       content: userQuery,
     },
-  ];
+  ]);
 
   const maxIterations = 40;
   let turns = 0;
@@ -47,8 +63,8 @@ async function runAgent(userQuery: string, sandboxName: string) {
         ),
       );
 
-      console.log(`agent response...✅✅`);
-      console.log(JSON.stringify(response));
+      // console.log(`agent response...✅✅`);
+      // console.log(JSON.stringify(response));
     } catch (error) {
       if (controller.signal.aborted) {
         return "agent run aborted";
@@ -86,6 +102,13 @@ async function runAgent(userQuery: string, sandboxName: string) {
       ...(response.output as OpenAI.Responses.ResponseInput as InputItem[]),
     );
 
+    addMessage([
+      {
+        role: "assistant",
+        content: response.output_text,
+      },
+    ]);
+
     const preserveInputItems = 5; // preserve last 'n' input items to be passed to next turn
 
     const cutoffIndex =
@@ -100,11 +123,6 @@ async function runAgent(userQuery: string, sandboxName: string) {
     logData("response/output", response.output);
     logData("response/usage", response.usage);
 
-    // tool calls that model has requested, call the tools manually in your code
-    const toolCalls = response.output.filter(
-      (item) => item.type === "function_call",
-    );
-
     logData("response/output-text", response.output_text);
     console.log(`🤖: ${response.output_text}`);
     return response.output_text;
@@ -112,3 +130,5 @@ async function runAgent(userQuery: string, sandboxName: string) {
 
   throw new Error("Agent exceeded maximum iterations");
 }
+
+await runAgent("can you give me some books recommendations?");

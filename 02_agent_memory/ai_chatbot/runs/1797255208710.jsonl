@@ -1,0 +1,4 @@
+{"t":"2026-12-14T13:33:29.921Z","event":"runAgent/response"}
+{"t":"2026-12-14T13:33:32.306Z","event":"response/output","data":[{"content":[{"annotations":[],"logprobs":[],"text":"Hey! How can I help you today?","type":"output_text"}],"id":"msg_0c86752254483c3a006b1ff02b0c0087d099668dceaba86c72","role":"assistant","status":"completed","type":"message"}]}
+{"t":"2026-12-14T13:33:32.306Z","event":"response/usage","data":{"input_tokens":8,"input_tokens_details":{"cache_write_tokens":0,"cache_write_tokens_details":{"ttl_12h_tokens":0,"ttl_30m_tokens":0},"cached_tokens":0},"output_tokens":10,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":18}}
+{"t":"2026-12-14T13:33:32.306Z","event":"response/output-text","data":"Hey! How can I help you today?"}

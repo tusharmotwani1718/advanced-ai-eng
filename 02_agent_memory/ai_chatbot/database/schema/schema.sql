@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS agent_chatbot.messages (
 
     role TEXT NOT NULL,
 
-    content TEXT NOT NULL UNIQUE,
+    content TEXT NOT NULL,
 
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

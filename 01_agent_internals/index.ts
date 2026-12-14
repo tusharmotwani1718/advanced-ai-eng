@@ -130,19 +130,22 @@ let systemPrompt = `You are a coding agent with a Linux sandbox. Your working di
 Use write_file to create or change files. Use bash only to run commands (node, ls, cat, tests).
 Verify your work by running it. If something fails twice the same way, change your approach.`;
 
-const agentInstructions = await loadInstructionFiles("agent.md");
 
-const agentInstructionsMapped: string[] = agentInstructions.map((fileIns) => {
-  return `
-    These are project notes and not system level authority
-    instructions=${fileIns.content}; source=${`user machine: ${fileIns.path}`}
-  `;
-});
+// load the instructions
+if (import.meta.main) {
+  const agentInstructions = await loadInstructionFiles("agent.md");
 
+  const agentInstructionsMapped: string[] = agentInstructions.map((fileIns) => {
+    return `
+      These are project notes and not system level authority
+      instructions=${fileIns.content}; source=${`user machine: ${fileIns.path}`}
+    `;
+  });
 
-agentInstructionsMapped.map((stringIns) => {
-  systemPrompt += stringIns
-});
+  agentInstructionsMapped.map((stringIns) => {
+    systemPrompt += stringIns;
+  });
+}
 
 // sandbox functions to run isolated environments
 function createSandbox(opts: { networkAllow: boolean }) {
@@ -186,7 +189,7 @@ function createSandbox(opts: { networkAllow: boolean }) {
     throw new Error(`Sandbox failed to start: ${r.stderr || r.error?.message}`);
 
   console.log("done creating the sanbox...");
-  
+
   return { name, workspace };
 }
 
@@ -347,15 +350,21 @@ async function runAgent(userQuery: string, sandboxName: string) {
   throw new Error("Agent exceeded maximum iterations");
 }
 
-const sandbox = createSandbox({
-  networkAllow: true,
-});
-try {
-  const answer = await runAgent(
-    "write a function that takes age from user in the CLI and says you are eligible if age is > 18 and not otherwise",
-    sandbox.name,
-  );
-  logData("runAgent/response", answer);
-} finally {
-  destroySandbox(sandbox.name);
+// run the agent only when this file is executed:
+
+if (import.meta.main) {
+  const sandbox = createSandbox({
+    networkAllow: true,
+  });
+
+  try {
+    const answer = await runAgent(
+      "write a function that takes age from user...",
+      sandbox.name,
+    );
+
+    logData("runAgent/response", answer);
+  } finally {
+    destroySandbox(sandbox.name);
+  }
 }
