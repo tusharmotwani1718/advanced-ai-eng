@@ -9,3 +9,14 @@ CREATE TABLE IF NOT EXISTS agent_chatbot.messages (
 
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+
+CREATE TABLE IF NOT EXISTS agent_chatbot.runs (
+    id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+
+    run_id TEXT NOT NULL,
+
+    status TEXT DEFAULT 'QUEUED',
+
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

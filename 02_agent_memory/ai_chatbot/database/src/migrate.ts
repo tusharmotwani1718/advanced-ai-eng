@@ -2,7 +2,7 @@ import {db} from "./db";
 
 
 try {
-    await db.file("./schema/schema.sql");
+    await db.file("../schema/schema.sql");
     
     console.log("database schema created...");
 } catch (error) {
