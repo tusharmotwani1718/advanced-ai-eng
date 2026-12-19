@@ -3,6 +3,8 @@ CREATE SCHEMA IF NOT EXISTS agent_chatbot;
 CREATE TABLE IF NOT EXISTS agent_chatbot.messages (
     id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 
+    run_id TEXT NOT NULL,
+
     role TEXT NOT NULL,
 
     content TEXT NOT NULL,

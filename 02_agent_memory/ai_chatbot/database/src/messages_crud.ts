@@ -3,6 +3,7 @@ import { db } from "./db";
 export type MessageInput = {
   role: "developer" | "assistant" | "user" | "system";
   content: string;
+  run_id: string;
 };
 
 export interface DBMessage extends MessageInput {
@@ -15,19 +16,20 @@ export async function addMessage(messages: MessageInput[]) {
     await db`
         INSERT INTO agent_chatbot.messages (
             role,
-            content
+            content,
+            run_id
         )
         VALUES (
             ${message.role},
-            ${message.content}
+            ${message.content},
+            ${message.run_id}
         )
-    
     `;
   });
 }
 
 export async function getMessages() : Promise<DBMessage[]>{
   return await db`
-        SELECT role, content FROM agent_chatbot.messages 
+        SELECT role, content, run_id FROM agent_chatbot.messages 
     `;
 }

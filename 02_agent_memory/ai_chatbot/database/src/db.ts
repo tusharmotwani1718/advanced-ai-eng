@@ -17,5 +17,5 @@ export const db = new SQL({
     idleTimeout: 30,
     connectionTimeout: 10,
     maxLifetime: 3600,
-    prepare: true
+    prepare: false
 })
