@@ -10,10 +10,11 @@ import {
   getRun,
   getRuns,
   changeRunStats,
-  createRunWithTurnFirstMessage
+  createRunWithTurnFirstMessage,
 } from "../../02_agent_memory/ai_chatbot/database/src/runs_crud";
-import {agentTools} from "./tools"
+import { agentTools, AgentToolsRegistry } from "./tools";
 import { randomUUIDv7 } from "bun";
+import { ToolsRegistry } from "../../01_agent_internals/tools";
 
 const client = new OpenAI({
   maxRetries: 0,
@@ -35,9 +36,9 @@ async function runAgent(userQuery: string) {
     run_id,
     status: "QUEUED",
     message: {
-        role: "user",
-        content: userQuery
-    }
+      role: "user",
+      content: userQuery,
+    },
   });
 
   let dbMessages = await getMessages();
@@ -46,11 +47,6 @@ async function runAgent(userQuery: string) {
   console.log(dbMessages);
 
   let input: OpenAI.Responses.ResponseInput = dbMessages;
-
-  input.push({
-    role: "user",
-    content: userQuery,
-  });
 
 
   const maxIterations = 40;
@@ -73,7 +69,7 @@ async function runAgent(userQuery: string) {
             model: "gpt-4.1-mini",
             instructions: systemPrompt,
             input: input,
-            tools: agentTools
+            tools: agentTools,
           },
           { signal: controller.signal },
         ),
@@ -100,34 +96,60 @@ async function runAgent(userQuery: string) {
       ...(response.output as OpenAI.Responses.ResponseInput as InputItem[]),
     );
 
-    addMessage([
-      {
-        role: "assistant",
-        content: response.output_text,
-        run_id
-      },
-    ]);
-
-    const preserveInputItems = 5; // preserve last 'n' input items to be passed to next turn
-
-    const cutoffIndex =
-      turnStarts.length > preserveInputItems
-        ? turnStarts[turnStarts.length - preserveInputItems]
-        : 0;
-
-    if (cutoffIndex == undefined) {
-      return `ERROR: no cutoff index, the input compaction may fail`;
+    // only add the agent response as message when the llm has produced the output response. If the next step is to call a tool, the llm does not produces any output text.
+    if(response.output_text.length > 0) {
+      await addMessage([
+        {
+          role: "assistant",
+          content: response.output_text,
+          run_id,
+        },
+      ]);
     }
 
-    logData("response/output", response.output);
-    logData("response/usage", response.usage);
+    // Extract requested tool calls
+    const toolCalls = response.output.filter(
+      (item) => item.type === "function_call",
+    );
 
-    logData("response/output-text", response.output_text);
-    console.log(`🤖: ${response.output_text}`);
-    return response.output_text;
+    // Terminate when no more tool calls are requested
+    if (toolCalls.length === 0) {
+      console.log(`agent response...🤖`);
+      console.log(response.output_text);
+      return response.output_text;
+    }
+
+    // Execute and await all tool calls
+    const toolOutputs = await Promise.all(
+      toolCalls.map(async (tc) => {
+        const tool = AgentToolsRegistry.find(
+          (registeredTool) =>
+            registeredTool.name === tc.name,
+        );
+
+        if (!tool) {
+          throw new Error(
+            `Required tool not registered: ${tc.name}`,
+          );
+        }
+
+        const result = await tool.runFunc();
+
+        return {
+          type: "function_call_output" as const,
+          call_id: tc.call_id,
+          output: result,
+        };
+      }),
+    );
+
+    input.push(...toolOutputs);
+
+
+
   }
 
   throw new Error("Agent exceeded maximum iterations");
 }
 
-await runAgent("hey");
+await runAgent("can you let me know current weather please?");

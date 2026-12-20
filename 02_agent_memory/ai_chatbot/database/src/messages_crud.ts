@@ -30,6 +30,6 @@ export async function addMessage(messages: MessageInput[]) {
 
 export async function getMessages() : Promise<DBMessage[]>{
   return await db`
-        SELECT role, content, run_id FROM agent_chatbot.messages 
+        SELECT role, content FROM agent_chatbot.messages 
     `;
 }

@@ -4,9 +4,9 @@ async function fetchWeather() {
 
     console.log("Fetching weather...");
 
-    setTimeout(() => {
-
-    }, 5000);
+    await new Promise((resolve) => {
+        setTimeout(resolve, 5000);
+    })
 
     return `23 degree Celsius`;
 }
@@ -16,9 +16,9 @@ async function fetchWeather() {
 async function sendMail() {
     console.log("Sending mail...");
 
-    setTimeout(() => {
-
-    }, 3000);
+    await new Promise((resolve) => {
+        setTimeout(resolve, 3000);
+    })
 
     return `mail sent...`;
 }
@@ -40,3 +40,20 @@ export const agentTools : OpenAI.Responses.FunctionTool[] = [
         description: "tool to send mail" 
     }
 ]
+
+
+type AgentTool = {
+    name: string;
+    runFunc: () => Promise<string>;
+};
+
+export const AgentToolsRegistry: AgentTool[] = [
+    {
+        name: "fetchWeatherTool",
+        runFunc: fetchWeather
+    },
+    {
+        name: "sendMailTool",
+        runFunc: sendMail
+    }
+];
