@@ -4,6 +4,7 @@ import { logData } from "../../01_agent_internals/utils";
 import {
   addMessage,
   getMessages,
+  type MessageInput,
 } from "../../02_agent_memory/ai_chatbot/database/src/messages_crud";
 import {
   addRun,
@@ -14,7 +15,7 @@ import {
 } from "../../02_agent_memory/ai_chatbot/database/src/runs_crud";
 import { agentTools, AgentToolsRegistry } from "./tools";
 import { randomUUIDv7 } from "bun";
-import { ToolsRegistry } from "../../01_agent_internals/tools";
+import { output } from "zod";
 
 const client = new OpenAI({
   maxRetries: 0,
@@ -28,7 +29,7 @@ process.on("SIGINT", () => {
   controller.abort();
 }); // Ctrl+C
 
-async function runAgent(userQuery: string) {
+async function callLLM(userQuery: string) {
   // add the run in the database:
   const run_id = randomUUIDv7();
 
@@ -41,13 +42,19 @@ async function runAgent(userQuery: string) {
     },
   });
 
+  await runAgent(run_id);
+}
+
+async function runAgent(run_id: string) {
+
+  let seq = 0;
+
   let dbMessages = await getMessages();
 
   console.log("fetched db messages...");
   console.log(dbMessages);
 
   let input: OpenAI.Responses.ResponseInput = dbMessages;
-
 
   const maxIterations = 40;
   let turns = 0;
@@ -75,8 +82,35 @@ async function runAgent(userQuery: string) {
         ),
       );
 
-      // console.log(`agent response...✅✅`);
-      // console.log(JSON.stringify(response));
+      console.log(`agent response...✅✅`);
+      console.log(JSON.stringify(response));
+
+      let items: MessageInput[] = [];
+
+
+      if(response?.output) {
+        response.output.map((llmOutput) => {
+
+          let status: "completed" | "in_progress" | "incomplete" = "incomplete";
+          let type: "function_call" | "message" = "function_call";
+
+          if(llmOutput.type === "function_call" || llmOutput.type === "message") {
+            status = llmOutput.status || "completed";
+            type = llmOutput.type;
+          }
+
+
+          items.push({
+            run_id,
+            payload: `${llmOutput}`,
+            seq: ++seq,
+            status,
+            type,
+            role: llmOutput.type == "message" ? llmOutput.role : null,
+            content: llmOutput.type == "message" ? response?.output_text : null
+          })
+        })
+      }
     } catch (error) {
       if (controller.signal.aborted) {
         return "agent run aborted";
@@ -96,16 +130,12 @@ async function runAgent(userQuery: string) {
       ...(response.output as OpenAI.Responses.ResponseInput as InputItem[]),
     );
 
-    // only add the agent response as message when the llm has produced the output response. If the next step is to call a tool, the llm does not produces any output text.
-    if(response.output_text.length > 0) {
-      await addMessage([
-        {
-          role: "assistant",
-          content: response.output_text,
-          run_id,
-        },
-      ]);
-    }
+    // // only add the agent response as message when the llm has produced the output response. If the next step is to call a tool, the llm does not produces any output text.
+    // if (response.output_text.length > 0) {
+    //   await addMessage([{
+    //     role
+    //   }]);
+    // }
 
     // Extract requested tool calls
     const toolCalls = response.output.filter(
@@ -123,14 +153,11 @@ async function runAgent(userQuery: string) {
     const toolOutputs = await Promise.all(
       toolCalls.map(async (tc) => {
         const tool = AgentToolsRegistry.find(
-          (registeredTool) =>
-            registeredTool.name === tc.name,
+          (registeredTool) => registeredTool.name === tc.name,
         );
 
         if (!tool) {
-          throw new Error(
-            `Required tool not registered: ${tc.name}`,
-          );
+          throw new Error(`Required tool not registered: ${tc.name}`);
         }
 
         const result = await tool.runFunc();
@@ -144,12 +171,9 @@ async function runAgent(userQuery: string) {
     );
 
     input.push(...toolOutputs);
-
-
-
   }
 
   throw new Error("Agent exceeded maximum iterations");
 }
 
-await runAgent("can you let me know current weather please?");
+await callLLM("hey, can you tell me current weather");

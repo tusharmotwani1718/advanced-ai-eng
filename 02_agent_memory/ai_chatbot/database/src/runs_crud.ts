@@ -52,12 +52,14 @@ export async function createRunWithTurnFirstMessage(run: RunInput) {
             INSERT INTO agent_chatbot.messages (
             role,
             content,
-            run_id
+            run_id,
+            type
         )
         VALUES (
             ${run.message?.role},
             ${run.message?.content},
-            ${run.run_id}
+            ${run.run_id},
+            message
         )
         `;
 

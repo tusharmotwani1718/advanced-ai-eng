@@ -5,9 +5,17 @@ CREATE TABLE IF NOT EXISTS agent_chatbot.messages (
 
     run_id TEXT NOT NULL,
 
-    role TEXT NOT NULL,
+    seq INTEGER NOT NULL,
 
-    content TEXT NOT NULL,
+    payload TEXT NOT NULL,
+
+    type TEXT NOT NULL,
+
+    status TEXT,
+
+    role TEXT, -- optional only required when type == "message"
+
+    content TEXT, -- optional only required when type == "message"
 
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
