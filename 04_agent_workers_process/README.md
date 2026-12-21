@@ -1,0 +1,54 @@
+# Workspace agent
+
+The Bun CLI runs one prompt in the foreground. Its read-only sample tool returns fictional tasks from Gmail, Google Sheets, and GitHub. The CLI stores the run and the model's conversation items in Supabase Postgres via Bun SQL.
+
+## Run the demo
+
+Fill in the ignored `.env` file. If it is missing, copy `.env.example` to `.env`.
+
+- `DATABASE_URL` is the full Postgres URI from **Connect** in the Supabase dashboard. Choose **Session pooler** if you need IPv4. Replace the password placeholder, percent-encode reserved characters in the password, and add `sslmode=require` to the URI's query parameters. [Supabase connection guide](https://supabase.com/docs/guides/database/connecting-to-postgres)
+- `OPENAI_API_KEY` is your OpenAI API key. The local client sends requests with Bun's `fetch`. [OpenAI quickstart](https://developers.openai.com/api/docs/quickstart)
+- `OPENAI_MODEL` is optional. The requested default is `gpt-4.1-mini`, which OpenAI has scheduled to shut down on January 14, 2027. [OpenAI deprecation schedule](https://developers.openai.com/api/docs/deprecations)
+
+```bash
+bun install
+bun run db:check
+bun run db:migrate
+bun run agent "Use list_demo_tasks and summarize my demo workspace tasks."
+```
+
+## What gets written
+
+1. The CLI writes a `running` row to `runs` and records the instructions and user prompt in `steps` in one transaction. The schema also supports `pending` for a future worker queue.
+2. `client.responses.create()` sends the instructions, tool definition, and conversation. The agent appends each returned item to `steps`. When an item asks for a function call, the Bun process executes it and sends back a `function_call_output` with the same `call_id`. [OpenAI function calling](https://developers.openai.com/api/docs/guides/function-calling)
+3. `tool_calls` records the execution. The agent commits `started` before running the tool, then commits `finished` and the `function_call_output` step together. When the model returns a final message, the agent commits that message and marks the run `completed` in the same transaction.
+
+`steps` is the ordered conversation. Its primary key `(run_id, seq)` makes sequence numbers unique within each run. `tool_calls` answers execution questions such as which function was invoked, with which arguments, and what it returned. It uses `(run_id, call_id)` to match the model's request to the corresponding execution.
+
+The agent uses `store: false` and sends the conversation history on each request. This keeps the conversation visible in Postgres and avoids relying on an OpenAI response ID for the next turn. The requests grow as the conversation gets longer. [OpenAI conversation state](https://developers.openai.com/api/docs/guides/conversation-state)
+
+A process crash between the two tool transactions can leave a row at `started` even if the tool returned. Postgres can commit the database records together, but it cannot include the external tool's side effect in that transaction. A stopped run can remain `running` until we add recovery.
+
+## Inspect a run
+
+Copy the run ID printed by the CLI and use it in the Supabase SQL editor. The hyphen in the schema name requires double quotes around `"agent-worker"`.
+
+```sql
+SELECT status, model, final_output, error
+FROM "agent-worker".runs
+WHERE run_id = '<run-id>';
+
+SELECT seq, type, payload
+FROM "agent-worker".steps
+WHERE run_id = '<run-id>'
+ORDER BY seq;
+
+SELECT call_id, tool, status, args, result, started_at
+FROM "agent-worker".tool_calls
+WHERE run_id = '<run-id>'
+ORDER BY started_at;
+```
+
+A successful tool run typically shows `message → message → function_call → function_call_output → message`. The first two messages are the developer instructions and the user prompt.
+
+Run `bun run typecheck` to check the TypeScript.
