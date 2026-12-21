@@ -18,26 +18,38 @@ bun run agent "Use list_demo_tasks and summarize my demo workspace tasks."
 bun run agent "Which of those tasks involves a pull request?"
 ```
 
-Every invocation continues the same conversation. The agent reads the messages, tool calls, and tool results from completed runs in chronological order, then appends the new prompt. Limiting the history to completed runs keeps unfinished tool exchanges out of the next request. The current developer instructions are sent once per request via `instructions`.
+Each new prompt continues the same conversation. The agent reads the messages, tool calls, and tool results from completed runs in chronological order, then appends the new prompt. Limiting the history to completed runs keeps unfinished tool exchanges out of the next request. The current developer instructions are sent once per request via `instructions`.
+
+## Resume an interrupted run
+
+After applying the migrations, save the run ID printed by the CLI. Once the original process has exited, resume that turn before submitting another prompt.
+
+```bash
+bun run agent --resume "RUN_ID_FROM_TERMINAL"
+```
+
+The executor loads the original prompt, instructions, model, and saved steps. It matches saved calls and results by `call_id`. A missing result means the executor handles the saved call first, using the same tool-call row if it already exists. A saved result goes straight into the next model request. A completed run returns its saved final answer.
+
+The demo's tool only reads sample data, so a call that was left at `started` can be repeated. For runs created before the resume migration, the executor resumes from checkpoints it can verify and reports an error if the last saved model response could be incomplete.
 
 ## What gets written
 
-1. The CLI writes a `running` row to `runs` and records the instructions and user prompt in `steps` in one transaction. The schema also supports `pending` for a future worker queue.
-2. `client.responses.create()` sends the instructions, tool definition, and conversation. The agent appends each returned item to `steps`. When an item asks for a function call, the Bun process executes it and sends back a `function_call_output` with the same `call_id`. [OpenAI function calling](https://developers.openai.com/api/docs/guides/function-calling)
+1. The CLI creates a `pending` run and records the instructions and user prompt in `steps` in one transaction. The executor marks the run `running` before it starts the work.
+2. `client.responses.create()` sends the instructions, tool definition, and conversation. The agent commits all items from a completed response together with the `model_turns` count. That count preserves the six-turn limit across restarts. When the model asks for a function call, the Bun process executes it and sends back a `function_call_output` with the same `call_id`. [OpenAI function calling](https://developers.openai.com/api/docs/guides/function-calling)
 3. `tool_calls` records the execution. The agent commits `started` before running the tool, then commits `finished` and the `function_call_output` step together. When the model returns a final message, the agent commits that message and marks the run `completed` in the same transaction.
 
 `steps` is the ordered conversation. Its primary key `(run_id, seq)` makes sequence numbers unique within each run. `tool_calls` answers execution questions such as which function was invoked, with which arguments, and what it returned. It uses `(run_id, call_id)` to match the model's request to the corresponding execution.
 
 The agent uses `store: false` and sends the conversation history on each request. This keeps the conversation visible in Postgres and avoids relying on an OpenAI response ID for the next turn. The requests grow as the conversation gets longer. [OpenAI conversation state](https://developers.openai.com/api/docs/guides/conversation-state)
 
-A process crash between the two tool transactions can leave a row at `started` even if the tool returned. Postgres can commit the database records together, but it cannot include the external tool's side effect in that transaction. A stopped run can remain `running` until we add recovery.
+A process crash between the two tool transactions can leave a row at `started` even if the tool returned. Postgres can commit the database records together, but it cannot include an external tool's side effect in that transaction. A stopped run can remain `running` until you resume it.
 
 ## Inspect a run
 
 Copy the run ID printed by the CLI and use it in the Supabase SQL editor. The hyphen in the schema name requires double quotes around `"agent-worker"`.
 
 ```sql
-SELECT status, model, final_output, error
+SELECT status, model, model_turns, final_output, error
 FROM "agent-worker".runs
 WHERE run_id = '<run-id>';
 

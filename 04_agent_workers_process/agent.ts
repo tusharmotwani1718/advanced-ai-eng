@@ -1,5 +1,10 @@
 import type { SQL } from "bun";
-import type { createOpenAIClient, FunctionCall, FunctionCallOutput, InputItem } from "./openai";
+import type {
+  createOpenAIClient,
+  FunctionCall,
+  FunctionCallOutput,
+  InputItem,
+} from "./openai";
 import { executeTool, openAITools } from "./tools";
 
 const systemPrompt = `You are a demo workspace assistant. Use the available tool for sample
@@ -12,45 +17,152 @@ export async function runAgent(
   prompt: string,
   model = "gpt-4.1-mini",
 ) {
-  const runId = crypto.randomUUID();
-  const userMessage = { type: "message", role: "user", content: prompt } as const;
-  const history = await db<{ payload: InputItem }[]>`
-    SELECT steps.payload
-    FROM "agent-worker".runs AS runs
-    JOIN "agent-worker".steps AS steps USING (run_id)
-    WHERE runs.status = 'completed'
-      AND steps.payload ->> 'role' IS DISTINCT FROM 'developer'
-    ORDER BY runs.created_at, runs.run_id, steps.seq
-  `;
-  const input: InputItem[] = [...history.map(({ payload }) => payload), userMessage];
-  let nextSeq = 0;
+  const runId = await createRun(db, prompt, model);
+  console.log(`Run ${runId} created`);
+  return executeRun(db, client, runId);
+}
 
-  // function to append a step/item
-  async function appendStep(sql: SQL, item: InputItem) {
-    await sql`
-      INSERT INTO "agent-worker".steps (run_id, seq, type, payload)
-      VALUES (${runId}, ${nextSeq}, ${item.type}, ${JSON.stringify(item)}::text::jsonb)
-    `;
-    nextSeq += 1;
-  }
+async function createRun(db: SQL, prompt: string, model: string) {
+  const runId = crypto.randomUUID();
 
   await db.begin(async (tx) => {
     await tx`
-      INSERT INTO "agent-worker".runs (run_id, status, model)
-      VALUES (${runId}, 'running', ${model})
+      INSERT INTO "agent-worker".runs (run_id, model, model_turns)
+      VALUES (${runId}, ${model}, 0)
     `;
-    // Log instructions alongside the prompt. The API receives them in its instructions field.
-    await appendStep(tx, { type: "message", role: "developer", content: systemPrompt });
-    await appendStep(tx, userMessage);
+    await appendStep(tx, runId, 0, {
+      type: "message",
+      role: "developer",
+      content: systemPrompt,
+    });
+    await appendStep(tx, runId, 1, {
+      type: "message",
+      role: "user",
+      content: prompt,
+    });
   });
-  console.log(`Run ${runId} started`);
+
+  return runId;
+}
+
+export async function executeRun(
+  db: SQL,
+  client: ReturnType<typeof createOpenAIClient>,
+  runId: string,
+) {
+  const [run] = await db<
+    {
+      status: string;
+      model: string;
+      final_output: string | null;
+      model_turns: number | null;
+    }[]
+  >`
+    SELECT status, model, final_output, model_turns
+    FROM "agent-worker".runs
+    WHERE run_id = ${runId}
+  `;
+  if (!run) {
+    throw new Error(`Run ${runId} was not found.`);
+  }
+  if (run.status === "completed") {
+    if (run.final_output === null) {
+      throw new Error(`Completed run ${runId} is missing its final output.`);
+    }
+    return run.final_output;
+  }
+
+  const steps = await db<{ seq: number; payload: InputItem }[]>`
+    SELECT seq, payload
+    FROM "agent-worker".steps
+    WHERE run_id = ${runId}
+    ORDER BY seq
+  `;
+  const instructions = steps[0]?.payload;
+  const prompt = steps[1]?.payload;
+  if (
+    instructions?.type !== "message" ||
+    instructions.role !== "developer" ||
+    prompt?.type !== "message" ||
+    prompt.role !== "user"
+  ) {
+    throw new Error(
+      `Run ${runId} is missing its original instructions or user prompt.`,
+    );
+  }
+
+  const runItems = steps.slice(1).map(({ payload }) => payload); // every item of the run except the systemPrompt
+  const savedCalls = runItems.filter((item) => item.type === "function_call"); // function_call in the plan till now
+  const savedResults = new Set(
+    runItems
+      .filter((item) => item.type === "function_call_output")
+      .map((item) => item.call_id),
+  ); // function_call_output till now
+
+  // pending calls: those have an entry in the items as function_call but not any associated function_call_output. The tool calls that are yet to be started. before retrying the run, call these first.
+  let pendingCalls = savedCalls.filter(
+    (call) => !savedResults.has(call.call_id),
+  );
+
+  if (
+    run.model_turns === null &&
+    steps.length > 2 &&
+    runItems.at(-1)?.type !== "function_call_output"
+  ) {
+    // Older code could save partial OpenAI output. A tool row proves it accepted that response.
+    const pendingCall = pendingCalls[0];
+    if (!pendingCall || !(await findToolCall(db, runId, pendingCall.call_id))) {
+      throw new Error(
+        `Run ${runId} predates durable checkpoints and its last model response could be incomplete.`,
+      );
+    }
+  }
+
+  const history = await db<{ payload: InputItem }[]>`
+    SELECT steps.payload
+    FROM "agent-worker".runs AS earlier
+    JOIN "agent-worker".steps AS steps ON steps.run_id = earlier.run_id
+    JOIN "agent-worker".runs AS current_run ON current_run.run_id = ${runId}
+    WHERE earlier.status = 'completed'
+      AND (earlier.created_at, earlier.run_id) < (current_run.created_at, current_run.run_id)
+      AND steps.payload ->> 'role' IS DISTINCT FROM 'developer'
+    ORDER BY earlier.created_at, earlier.run_id, steps.seq
+  `;
+
+  const input = [...history.map(({ payload }) => payload), ...runItems];
+  let nextSeq = (steps.at(-1)?.seq ?? -1) + 1;
+  // In this single-tool-call loop, each saved call represents one non-final model turn.
+  let modelTurns = run.model_turns ?? savedCalls.length;
+
+  await db`
+    UPDATE "agent-worker".runs SET status = 'running', error = NULL, model_turns = ${modelTurns}
+    WHERE run_id = ${runId}
+  `;
 
   try {
-    for (let request = 1; request <= maxModelRequests; request += 1) {
+    while (modelTurns < maxModelRequests) {
+
+      // pending calls are either pending tool calls from previous try of same run
+      // or pending calls are the tools to be called for function_call returned by the LLM in this try.
+
+      // in both cases, pendingCalls are tool_calls that are yet to be made for function_call returned by the LLM for this run
+      for (const call of pendingCalls) {
+        const output = await runToolCall(db, runId, call);
+        await db.begin(async (tx) => {
+          await tx`
+            UPDATE "agent-worker".tool_calls SET status = 'finished', result = ${output.output}::text::jsonb
+            WHERE run_id = ${runId} AND call_id = ${call.call_id}
+          `;
+          await appendStep(tx, runId, nextSeq, output);
+        });
+        nextSeq += 1;
+        input.push(output);
+      }
+
       const response = await client.responses.create(
         {
-          model,
-          instructions: systemPrompt,
+          model: run.model,
+          instructions: instructions.content,
           tools: openAITools,
           input,
           store: false,
@@ -59,67 +171,108 @@ export async function runAgent(
         { signal: AbortSignal.timeout(60_000) },
       );
 
-      const calls = response.output.filter((item) => item.type === "function_call");
+      if (response.status !== "completed") {
+        const detail =
+          response.error?.message ??
+          response.incomplete_details?.reason ??
+          response.status;
+        throw new Error(`OpenAI response did not complete: ${detail}`);
+      }
+
+      const calls = response.output.filter(
+        (item) => item.type === "function_call",
+      );
       const text = response.output
         .filter((item) => item.type === "message")
         .flatMap((item) => item.content)
-        .map((part) => part.type === "output_text" ? part.text : part.refusal)
-        .join("\n");
+        .map((part) => (part.type === "output_text" ? part.text : part.refusal))
+        .join("\n")
+        .trim();
+      const finalOutput = calls.length === 0 ? text : null;
+      if (finalOutput === "") {
+        throw new Error(
+          "OpenAI returned neither a final message nor a function call.",
+        );
+      }
 
-      // finalOutput when no tool calls generated by the LLM:
-      const finalOutput = response.status === "completed" && calls.length === 0 ? text.trim() : "";
-
+      // Add the complete plan steps in the same txn. The next attempt either see the whole plan from previous one or none of it.
       await db.begin(async (tx) => {
-        for (const item of response.output) {
-          // add the complete plan (message, function_call output types) in the same txn:
-          await appendStep(tx, item);
+        for (const [offset, item] of response.output.entries()) {
+          await appendStep(tx, runId, nextSeq + offset, item);
         }
-        if (finalOutput) {
-          await tx`
-            UPDATE "agent-worker".runs SET status = 'completed', final_output = ${finalOutput}
-            WHERE run_id = ${runId}
-          `;
-        }
+        await tx`
+          UPDATE "agent-worker".runs
+          SET model_turns = ${modelTurns + 1}, status = ${finalOutput === null ? "running" : "completed"},
+              final_output = ${finalOutput}
+          WHERE run_id = ${runId}
+        `;
       });
 
-      if (response.status !== "completed") {
-        const detail = response.error?.message ?? response.incomplete_details?.reason ?? response.status;
-        throw new Error(`OpenAI response did not complete: ${detail}`);
-      }
-      if (finalOutput) {
+      if (finalOutput !== null) {
         return finalOutput;
       }
-      if (calls.length === 0) {
-        throw new Error("OpenAI returned neither a final message nor a function call.");
-      }
-      if (request === maxModelRequests) break;
 
+      nextSeq += response.output.length;
+      modelTurns += 1;
       input.push(...response.output);
-      for (const call of calls) {
-        const output = await runToolCall(db, runId, call);
-        await db.begin(async (tx) => {
-          await tx`
-            UPDATE "agent-worker".tool_calls SET status = 'finished', result = ${output.output}::text::jsonb
-            WHERE run_id = ${runId} AND call_id = ${call.call_id}
-          `;
-          await appendStep(tx, output);
-        });
-        input.push(output);
-      }
+      pendingCalls = calls;
     }
 
-    throw new Error(`Reached the limit of ${maxModelRequests} model requests.`);
+    throw new Error(`Reached the limit of ${maxModelRequests} model turns.`);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    await db`
-      UPDATE "agent-worker".runs SET status = 'failed', error = ${message}
-      WHERE run_id = ${runId}
-    `;
+    try {
+      await db`
+        UPDATE "agent-worker".runs SET status = 'failed', error = ${message}
+        WHERE run_id = ${runId} AND status = 'running'
+      `;
+    } catch (writeError) {
+      console.error("Failed to record the run error.", writeError);
+    }
     throw error;
   }
 }
 
-async function runToolCall(db: SQL, runId: string, call: FunctionCall): Promise<FunctionCallOutput> {
+async function appendStep(
+  db: SQL,
+  runId: string,
+  seq: number,
+  item: InputItem,
+) {
+  await db`
+    INSERT INTO "agent-worker".steps (run_id, seq, type, payload)
+    VALUES (${runId}, ${seq}, ${item.type}, ${JSON.stringify(item)}::text::jsonb)
+  `;
+}
+
+async function findToolCall(db: SQL, runId: string, callId: string) {
+  const [toolCall] = await db<
+    { status: string; result: { error?: string } | null }[]
+  >`
+    SELECT status, result
+    FROM "agent-worker".tool_calls
+    WHERE run_id = ${runId} AND call_id = ${callId}
+  `;
+  return toolCall;
+}
+
+async function runToolCall(
+  db: SQL,
+  runId: string,
+  call: FunctionCall,
+): Promise<FunctionCallOutput> {
+  const existing = await findToolCall(db, runId, call.call_id);
+  if (existing?.status === "failed") {
+    throw new Error(
+      existing.result?.error ?? `Tool call ${call.call_id} already failed.`,
+    );
+  }
+  if (existing?.status === "finished") {
+    throw new Error(
+      `Tool call ${call.call_id} is missing its saved output step.`,
+    );
+  }
+
   let args: unknown;
   try {
     args = JSON.parse(call.arguments);
@@ -127,14 +280,22 @@ async function runToolCall(db: SQL, runId: string, call: FunctionCall): Promise<
     args = call.arguments;
   }
 
-  await db`
-    INSERT INTO "agent-worker".tool_calls (run_id, call_id, tool, args)
-    VALUES (${runId}, ${call.call_id}, ${call.name}, ${JSON.stringify(args)}::text::jsonb)
-  `;
+  if (!existing) {
+    await db`
+      INSERT INTO "agent-worker".tool_calls (run_id, call_id, tool, args)
+      VALUES (${runId}, ${call.call_id}, ${call.name}, ${JSON.stringify(args)}::text::jsonb)
+    `;
+  }
 
+  // A previously started call can be repeated because the demo tool only reads sample data.
+  // will have to maintain a separate case existing.status === "started", if the tool calls are not safe to repeat
   try {
     const result = executeTool(call.name, args);
-    return { type: "function_call_output", call_id: call.call_id, output: JSON.stringify(result) };
+    return {
+      type: "function_call_output",
+      call_id: call.call_id,
+      output: JSON.stringify(result),
+    };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     await db`
