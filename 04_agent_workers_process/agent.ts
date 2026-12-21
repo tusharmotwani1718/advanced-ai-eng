@@ -14,7 +14,15 @@ export async function runAgent(
 ) {
   const runId = crypto.randomUUID();
   const userMessage = { type: "message", role: "user", content: prompt } as const;
-  const input: InputItem[] = [userMessage];
+  const history = await db<{ payload: InputItem }[]>`
+    SELECT steps.payload
+    FROM "agent-worker".runs AS runs
+    JOIN "agent-worker".steps AS steps USING (run_id)
+    WHERE runs.status = 'completed'
+      AND steps.payload ->> 'role' IS DISTINCT FROM 'developer'
+    ORDER BY runs.created_at, runs.run_id, steps.seq
+  `;
+  const input: InputItem[] = [...history.map(({ payload }) => payload), userMessage];
   let nextSeq = 0;
 
   // function to append a step/item

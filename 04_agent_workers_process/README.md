@@ -15,7 +15,10 @@ bun install
 bun run db:check
 bun run db:migrate
 bun run agent "Use list_demo_tasks and summarize my demo workspace tasks."
+bun run agent "Which of those tasks involves a pull request?"
 ```
+
+Every invocation continues the same conversation. The agent reads the messages, tool calls, and tool results from completed runs in chronological order, then appends the new prompt. Limiting the history to completed runs keeps unfinished tool exchanges out of the next request. The current developer instructions are sent once per request via `instructions`.
 
 ## What gets written
 
