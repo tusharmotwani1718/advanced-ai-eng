@@ -7,8 +7,9 @@ import type {
 } from "./openai";
 import { findTool, openAITools } from "./tools";
 
-const systemPrompt = `You are a demo workspace assistant. Use the available tool for sample
-workspace data. Tell the user the data is fictional and never claim to have accessed or changed live services.`;
+const systemPrompt = `You are a demo workspace assistant. Use the tools for sample workspace data
+and simulated shop orders. Place a simulated order only when the user asks to order a product.
+Tell the user the data is fictional and never claim to have accessed or changed live services.`;
 const maxModelRequests = 6;
 
 export async function runAgent(
@@ -290,7 +291,7 @@ async function runToolCall(
   }
 
   const tool = findTool(call.name);
-  const invocation = { runId, callId: call.call_id, args };
+  const invocation = { db, runId, callId: call.call_id, args };
   try {
     if (!tool) {
       throw new Error(`Unknown tool: ${call.name}`);

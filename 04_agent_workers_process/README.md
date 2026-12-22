@@ -20,6 +20,18 @@ bun run agent "Which of those tasks involves a pull request?"
 
 Each new prompt continues the same conversation. The agent reads the messages, tool calls, and tool results from completed runs in chronological order, then appends the new prompt. Limiting the history to completed runs keeps unfinished tool exchanges out of the next request. The current developer instructions are sent once per request via `instructions`.
 
+## Simulated shop
+
+The shop migration creates a separate `shop` schema and seeds three products. `get_products` reads the catalog. Each successful `order_a_product` invocation inserts a new order and returns its ID.
+
+```bash
+bun run db:migrate
+bun run agent "Use get_products to list the demo shop products."
+bun run agent "Place one simulated order for product ID 1."
+```
+
+The order insert commits separately from the agent's tool-result checkpoint. If the process stops between those commits, the order row can exist while `tool_calls.status` is still `started`. Resuming that call pauses with an unknown outcome until shop reconciliation is implemented.
+
 ## Resume an interrupted run
 
 After applying the migrations, save the run ID printed by the CLI. Once the original process has exited, resume that turn before submitting another prompt.
@@ -30,7 +42,7 @@ bun run agent --resume "RUN_ID_FROM_TERMINAL"
 
 The executor loads the original prompt, instructions, model, and saved steps. It matches saved calls and results by `call_id`. A missing result means the executor handles the saved call first, using the same tool-call row if it already exists. A saved result goes straight into the next model request. A completed run returns its saved final answer.
 
-The demo's tool only reads sample data, so a call that was left at `started` can be repeated. For runs created before the resume migration, the executor resumes from checkpoints it can verify and reports an error if the last saved model response could be incomplete.
+The read-only tools can repeat a call left at `started`. For runs created before the resume migration, the executor resumes from checkpoints it can verify and reports an error if the last saved model response could be incomplete.
 
 ## What gets written
 
