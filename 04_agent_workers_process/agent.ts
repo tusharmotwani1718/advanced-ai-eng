@@ -12,18 +12,7 @@ and simulated shop orders. Place a simulated order only when the user asks to or
 Tell the user the data is fictional and never claim to have accessed or changed live services.`;
 const maxModelRequests = 6;
 
-export async function runAgent(
-  db: SQL,
-  client: ReturnType<typeof createOpenAIClient>,
-  prompt: string,
-  model = "gpt-4.1-mini",
-) {
-  const runId = await createRun(db, prompt, model);
-  console.log(`Run ${runId} created`);
-  return executeRun(db, client, runId);
-}
-
-async function createRun(db: SQL, prompt: string, model: string) {
+export async function createRun(db: SQL, prompt: string, model = "gpt-4.1-mini") {
   const runId = crypto.randomUUID();
 
   await db.begin(async (tx) => {
@@ -73,74 +62,76 @@ export async function executeRun(
     return run.final_output;
   }
 
-  const steps = await db<{ seq: number; payload: InputItem }[]>`
-    SELECT seq, payload
-    FROM "agent-worker".steps
-    WHERE run_id = ${runId}
-    ORDER BY seq
-  `;
-  const instructions = steps[0]?.payload;
-  const prompt = steps[1]?.payload;
-  if (
-    instructions?.type !== "message" ||
-    instructions.role !== "developer" ||
-    prompt?.type !== "message" ||
-    prompt.role !== "user"
-  ) {
-    throw new Error(
-      `Run ${runId} is missing its original instructions or user prompt.`,
-    );
-  }
-
-  const runItems = steps.slice(1).map(({ payload }) => payload); // every item of the run except the systemPrompt
-  const savedCalls = runItems.filter((item) => item.type === "function_call"); // function_call in the plan till now
-  const savedResults = new Set(
-    runItems
-      .filter((item) => item.type === "function_call_output")
-      .map((item) => item.call_id),
-  ); // function_call_output till now
-
-  // A pending call has no saved output. Its execution may already have started.
-  let pendingCalls = savedCalls.filter(
-    (call) => !savedResults.has(call.call_id),
-  );
-
-  if (
-    run.model_turns === null &&
-    steps.length > 2 &&
-    runItems.at(-1)?.type !== "function_call_output"
-  ) {
-    // Older code could save partial OpenAI output. A tool row proves it accepted that response.
-    const pendingCall = pendingCalls[0];
-    if (!pendingCall || !(await findToolCall(db, runId, pendingCall.call_id))) {
+  try {
+    const steps = await db<{ seq: number; payload: InputItem }[]>`
+      SELECT seq, payload
+      FROM "agent-worker".steps
+      WHERE run_id = ${runId}
+      ORDER BY seq
+    `;
+    const instructions = steps[0]?.payload;
+    const prompt = steps[1]?.payload;
+    if (
+      instructions?.type !== "message" ||
+      instructions.role !== "developer" ||
+      prompt?.type !== "message" ||
+      prompt.role !== "user"
+    ) {
       throw new Error(
-        `Run ${runId} predates durable checkpoints and its last model response could be incomplete.`,
+        `Run ${runId} is missing its original instructions or user prompt.`,
       );
     }
-  }
 
-  const history = await db<{ payload: InputItem }[]>`
-    SELECT steps.payload
-    FROM "agent-worker".runs AS earlier
-    JOIN "agent-worker".steps AS steps ON steps.run_id = earlier.run_id
-    JOIN "agent-worker".runs AS current_run ON current_run.run_id = ${runId}
-    WHERE earlier.status = 'completed'
-      AND (earlier.created_at, earlier.run_id) < (current_run.created_at, current_run.run_id)
-      AND steps.payload ->> 'role' IS DISTINCT FROM 'developer'
-    ORDER BY earlier.created_at, earlier.run_id, steps.seq
-  `;
+    const runItems = steps.slice(1).map(({ payload }) => payload); // every item of the run except the systemPrompt
+    const savedCalls = runItems.filter((item) => item.type === "function_call"); // function_call in the plan till now
+    const savedResults = new Set(
+      runItems
+        .filter((item) => item.type === "function_call_output")
+        .map((item) => item.call_id),
+    ); // function_call_output till now
 
-  const input = [...history.map(({ payload }) => payload), ...runItems];
-  let nextSeq = (steps.at(-1)?.seq ?? -1) + 1;
-  // In this single-tool-call loop, each saved call represents one non-final model turn.
-  let modelTurns = run.model_turns ?? savedCalls.length;
+    // A pending call has no saved output. Its execution may already have started.
+    let pendingCalls = savedCalls.filter(
+      (call) => !savedResults.has(call.call_id),
+    );
 
-  await db`
-    UPDATE "agent-worker".runs SET status = 'running', error = NULL, model_turns = ${modelTurns}
-    WHERE run_id = ${runId}
-  `;
+    if (
+      run.model_turns === null &&
+      steps.length > 2 &&
+      runItems.at(-1)?.type !== "function_call_output"
+    ) {
+      // Older code could save partial OpenAI output. A tool row proves it accepted that response.
+      const pendingCall = pendingCalls[0];
+      if (!pendingCall || !(await findToolCall(db, runId, pendingCall.call_id))) {
+        throw new Error(
+          `Run ${runId} predates durable checkpoints and its last model response could be incomplete.`,
+        );
+      }
+    }
 
-  try {
+    const history = await db<{ payload: InputItem }[]>`
+      SELECT steps.payload
+      FROM "agent-worker".runs AS earlier
+      JOIN "agent-worker".steps AS steps ON steps.run_id = earlier.run_id
+      JOIN "agent-worker".runs AS current_run ON current_run.run_id = ${runId}
+      WHERE earlier.status = 'completed'
+        AND (earlier.created_at, earlier.run_id) < (current_run.created_at, current_run.run_id)
+        AND steps.payload ->> 'role' IS DISTINCT FROM 'developer'
+      ORDER BY earlier.created_at, earlier.run_id, steps.seq
+    `;
+
+    const input = [...history.map(({ payload }) => payload), ...runItems];
+    let nextSeq = (steps.at(-1)?.seq ?? -1) + 1;
+    // In this single-tool-call loop, each saved call represents one non-final model turn.
+    let modelTurns = run.model_turns ?? savedCalls.length;
+
+    if (run.status !== "running" || run.model_turns === null) {
+      await db`
+        UPDATE "agent-worker".runs SET status = 'running', error = NULL, model_turns = ${modelTurns}
+        WHERE run_id = ${runId}
+      `;
+    }
+
     while (modelTurns < maxModelRequests) {
       // pending calls are either pending tool calls from previous try of same run
       // or pending calls are the tools to be called for function_call returned by the LLM in this try.

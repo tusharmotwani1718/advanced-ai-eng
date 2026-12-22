@@ -7,6 +7,7 @@
     "db:check": "bun run database/src/index.ts",
     "db:migrate": "bun run database/src/migrate.ts",
     "agent": "bun run index.ts",
+    "worker": "bun run worker.ts",
     "typecheck": "bun check"
   },
   "devDependencies": {
