@@ -22,7 +22,7 @@ Each new prompt continues the same conversation. The agent reads the messages, t
 
 ## Simulated shop
 
-The shop migration creates a separate `shop` schema and seeds three products. `get_products` reads the catalog. Each successful `order_a_product` invocation inserts a new order and returns its ID.
+The shop migration creates a separate `shop` schema and seeds three products. `get_products` reads the catalog. Each new `order_a_product` call creates one simulated order and returns its ID.
 
 ```bash
 bun run db:migrate
@@ -30,7 +30,7 @@ bun run agent "Use get_products to list the demo shop products."
 bun run agent "Place one simulated order for product ID 1."
 ```
 
-The order insert commits separately from the agent's tool-result checkpoint. If the process stops between those commits, the order row can exist while `tool_calls.status` is still `started`. Resuming that call pauses with an unknown outcome until shop reconciliation is implemented.
+The agent saves the reconciliation key `run_id.call_id` before starting the order. The order insert commits separately from the agent's tool-result checkpoint. If the process stops between those commits, resume looks up the key and returns the original order ID. If a keyed order is missing, this exercise assumes the previous insert has settled and allows another attempt. The shop's unique key still limits each call to one order. An older call that started without a key pauses with an unknown outcome.
 
 ## Resume an interrupted run
 
@@ -70,7 +70,7 @@ FROM "agent-worker".steps
 WHERE run_id = '<run-id>'
 ORDER BY seq;
 
-SELECT call_id, tool, status, args, result, started_at
+SELECT call_id, tool, status, args, result, started_at, reconciliation_key
 FROM "agent-worker".tool_calls
 WHERE run_id = '<run-id>'
 ORDER BY started_at;

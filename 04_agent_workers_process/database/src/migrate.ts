@@ -2,7 +2,12 @@ import { connectDatabase } from "./db";
 
 try {
   await using db = connectDatabase();
-  for (const migration of ["001_initial.sql", "002_model_turns.sql", "003_shop.sql"]) {
+  for (const migration of [
+    "001_initial.sql",
+    "002_model_turns.sql",
+    "003_shop.sql",
+    "004_order_reconciliation.sql",
+  ]) {
     await db.file(`${import.meta.dir}/../migrations/${migration}`).simple();
     console.log(`Applied ${migration}.`);
   }

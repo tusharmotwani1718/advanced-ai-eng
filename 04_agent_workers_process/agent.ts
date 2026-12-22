@@ -251,9 +251,10 @@ async function findToolCall(db: SQL, runId: string, callId: string) {
       status: "started" | "finished" | "failed";
       args: unknown;
       result: { error?: string } | null;
+      reconciliation_key: string | null;
     }[]
   >`
-    SELECT status, args, result
+    SELECT status, args, result, reconciliation_key
     FROM "agent-worker".tool_calls
     WHERE run_id = ${runId} AND call_id = ${callId}
   `;
@@ -277,6 +278,8 @@ async function runToolCall(
     );
   }
 
+  const tool = findTool(call.name);
+  let reconciliationKey = existing?.reconciliation_key ?? null;
   let args = existing?.args;
   if (!existing) {
     try {
@@ -284,14 +287,16 @@ async function runToolCall(
     } catch {
       args = call.arguments;
     }
+    if (tool?.repeatability === "unsafeToRepeat") {
+      reconciliationKey = `${runId}.${call.call_id}`;
+    }
     await db`
-      INSERT INTO "agent-worker".tool_calls (run_id, call_id, tool, args)
-      VALUES (${runId}, ${call.call_id}, ${call.name}, ${JSON.stringify(args)}::text::jsonb)
+      INSERT INTO "agent-worker".tool_calls (run_id, call_id, tool, args, reconciliation_key)
+      VALUES (${runId}, ${call.call_id}, ${call.name}, ${JSON.stringify(args)}::text::jsonb, ${reconciliationKey})
     `;
   }
 
-  const tool = findTool(call.name);
-  const invocation = { db, runId, callId: call.call_id, args };
+  const invocation = { db, runId, callId: call.call_id, args, reconciliationKey };
   try {
     if (!tool) {
       throw new Error(`Unknown tool: ${call.name}`);

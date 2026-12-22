@@ -1,7 +1,13 @@
 import type { SQL } from "bun";
 import type { FunctionTool } from "./openai";
 
-type ToolInvocation = Readonly<{ db: SQL; runId: string; callId: string; args: unknown }>;
+type ToolInvocation = Readonly<{
+  db: SQL;
+  runId: string;
+  callId: string;
+  args: unknown;
+  reconciliationKey: string | null;
+}>;
 type ToolResult = Record<string, unknown>;
 
 type ReconciliationResult =
@@ -72,6 +78,24 @@ const getProducts: ToolDefinition = {
   },
 };
 
+type ShopOrder = { order_id: string; product_id: number };
+
+function getProductId(args: unknown) {
+  const id = typeof args === "object" && args !== null && "id" in args ? args.id : undefined;
+  if (typeof id === "number" && Number.isInteger(id) && id > 0 && id <= 2_147_483_647) {
+    return id;
+  }
+}
+
+async function findShopOrder(db: SQL, reconciliationKey: string) {
+  const [order] = await db<ShopOrder[]>`
+    SELECT id AS order_id, product_id
+    FROM shop.orders
+    WHERE reconciliation_key = ${reconciliationKey}
+  `;
+  return order;
+}
+
 const orderAProduct: ToolDefinition = {
   definition: {
     type: "function",
@@ -86,26 +110,47 @@ const orderAProduct: ToolDefinition = {
     strict: true,
   },
   repeatability: "unsafeToRepeat",
-  async execute({ db, args }) {
-    const id = typeof args === "object" && args !== null && "id" in args ? args.id : undefined;
-    if (typeof id !== "number" || !Number.isInteger(id) || id < 1 || id > 2_147_483_647) {
+  async execute({ db, args, reconciliationKey }) {
+    const id = getProductId(args);
+    if (id === undefined) {
       return { ordered: false, error: "The product ID must be a positive integer in the shop's ID range." };
+    }
+    if (!reconciliationKey) {
+      throw new Error("A reconciliation key is required to place a simulated order.");
     }
 
     // The shop commits this order before the agent commits its tool result.
-    const [order] = await db<{ order_id: string; product_id: number }[]>`
-      INSERT INTO shop.orders (product_id)
-      SELECT id FROM shop.products WHERE id = ${id}
+    const [insertedOrder] = await db<ShopOrder[]>`
+      INSERT INTO shop.orders (product_id, reconciliation_key)
+      SELECT id, ${reconciliationKey} FROM shop.products WHERE id = ${id}
+      ON CONFLICT (reconciliation_key) DO NOTHING
       RETURNING id AS order_id, product_id
     `;
+    const order = insertedOrder ?? await findShopOrder(db, reconciliationKey);
     if (!order) {
       return { ordered: false, error: `Product ${id} does not exist.` };
+    }
+    if (order.product_id !== id) {
+      throw new Error("The order's reconciliation key belongs to a different product.");
     }
 
     return { ordered: true, ...order };
   },
-  reconcile() {
-    return { outcome: "unknown", reason: "The simulated shop does not have order reconciliation yet." };
+  async reconcile({ db, args, reconciliationKey }) {
+    if (!reconciliationKey) {
+      return { outcome: "unknown", reason: "This call started before order reconciliation keys were recorded." };
+    }
+
+    const order = await findShopOrder(db, reconciliationKey);
+    if (!order) {
+      // This exercise assumes the earlier insert has settled before resume.
+      return { outcome: "confirmedNotExecuted" };
+    }
+    if (order.product_id !== getProductId(args)) {
+      return { outcome: "unknown", reason: "The saved key points to a different product." };
+    }
+
+    return { outcome: "confirmedExecuted", result: { ordered: true, ...order } };
   },
 };
 
