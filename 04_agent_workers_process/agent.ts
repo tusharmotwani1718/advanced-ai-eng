@@ -308,6 +308,7 @@ async function runToolCall(
         reconciliation.outcome !== "confirmedExecuted" &&
         reconciliation.outcome !== "confirmedNotExecuted"
       ) {
+        // unknown reconciliation output, let the human have a check or confirmation before proceeding further on this tool call
         throw new Error(
           `Outcome of tool call ${call.call_id} is unknown: ${reconciliation.reason}`,
         );
