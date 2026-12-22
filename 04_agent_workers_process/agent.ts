@@ -5,7 +5,7 @@ import type {
   FunctionCallOutput,
   InputItem,
 } from "./openai";
-import { executeTool, openAITools } from "./tools";
+import { findTool, openAITools } from "./tools";
 
 const systemPrompt = `You are a demo workspace assistant. Use the available tool for sample
 workspace data. Tell the user the data is fictional and never claim to have accessed or changed live services.`;
@@ -99,7 +99,7 @@ export async function executeRun(
       .map((item) => item.call_id),
   ); // function_call_output till now
 
-  // pending calls: those have an entry in the items as function_call but not any associated function_call_output. The tool calls that are yet to be started. before retrying the run, call these first.
+  // A pending call has no saved output. Its execution may already have started.
   let pendingCalls = savedCalls.filter(
     (call) => !savedResults.has(call.call_id),
   );
@@ -141,11 +141,10 @@ export async function executeRun(
 
   try {
     while (modelTurns < maxModelRequests) {
-
       // pending calls are either pending tool calls from previous try of same run
       // or pending calls are the tools to be called for function_call returned by the LLM in this try.
 
-      // in both cases, pendingCalls are tool_calls that are yet to be made for function_call returned by the LLM for this run
+      // Resolve each pending call before the next model request.
       for (const call of pendingCalls) {
         const output = await runToolCall(db, runId, call);
         await db.begin(async (tx) => {
@@ -247,9 +246,13 @@ async function appendStep(
 
 async function findToolCall(db: SQL, runId: string, callId: string) {
   const [toolCall] = await db<
-    { status: string; result: { error?: string } | null }[]
+    {
+      status: "started" | "finished" | "failed";
+      args: unknown;
+      result: { error?: string } | null;
+    }[]
   >`
-    SELECT status, result
+    SELECT status, args, result
     FROM "agent-worker".tool_calls
     WHERE run_id = ${runId} AND call_id = ${callId}
   `;
@@ -273,35 +276,70 @@ async function runToolCall(
     );
   }
 
-  let args: unknown;
-  try {
-    args = JSON.parse(call.arguments);
-  } catch {
-    args = call.arguments;
-  }
-
+  let args = existing?.args;
   if (!existing) {
+    try {
+      args = JSON.parse(call.arguments);
+    } catch {
+      args = call.arguments;
+    }
     await db`
       INSERT INTO "agent-worker".tool_calls (run_id, call_id, tool, args)
       VALUES (${runId}, ${call.call_id}, ${call.name}, ${JSON.stringify(args)}::text::jsonb)
     `;
   }
 
-  // A previously started call can be repeated because the demo tool only reads sample data.
-  // will have to maintain a separate case existing.status === "started", if the tool calls are not safe to repeat
+  const tool = findTool(call.name);
+  const invocation = { runId, callId: call.call_id, args };
   try {
-    const result = executeTool(call.name, args);
+    if (!tool) {
+      throw new Error(`Unknown tool: ${call.name}`);
+    }
+
+    let reconciliation;
+
+    // function_call is present, and tool_call row also exists already with the status == "started", then only reconcile. If the tool_call row is not present and is being added now, then the tool is being called for the first time itself.
+    if (
+      existing?.status === "started" &&
+      tool.repeatability === "unsafeToRepeat"
+    ) {
+      reconciliation = await tool.reconcile(invocation);
+      if (
+        reconciliation.outcome !== "confirmedExecuted" &&
+        reconciliation.outcome !== "confirmedNotExecuted"
+      ) {
+        throw new Error(
+          `Outcome of tool call ${call.call_id} is unknown: ${reconciliation.reason}`,
+        );
+      }
+    }
+
+    // if reconciliation found that the tool was executed before, the return the fetched output.
+    /*
+    otherwise: in both the cases:
+    1. reconciliation said tool was not executed
+    2. tool is being called for the first time: "tool_call" row is added now.
+
+    we can call the tool safely.
+    */
+    const result =
+      reconciliation?.outcome === "confirmedExecuted"
+        ? reconciliation.result
+        : await tool.execute(invocation);
     return {
       type: "function_call_output",
       call_id: call.call_id,
       output: JSON.stringify(result),
     };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    await db`
-      UPDATE "agent-worker".tool_calls SET status = 'failed', result = ${JSON.stringify({ error: message })}::text::jsonb
-      WHERE run_id = ${runId} AND call_id = ${call.call_id}
-    `;
+    // Keep uncertain unsafe calls at started so the next resume reconciles again.
+    if (tool?.repeatability === "safeToRepeat" || (!tool && !existing)) {
+      const message = error instanceof Error ? error.message : String(error);
+      await db`
+        UPDATE "agent-worker".tool_calls SET status = 'failed', result = ${JSON.stringify({ error: message })}::text::jsonb
+        WHERE run_id = ${runId} AND call_id = ${call.call_id}
+      `;
+    }
     throw error;
   }
 }
