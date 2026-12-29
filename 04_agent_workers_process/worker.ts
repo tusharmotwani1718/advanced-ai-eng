@@ -27,37 +27,56 @@ try {
   process.once("SIGTERM", stop);
 
   if (resumeId) {
+    // in case of resume, no loop, just execute the given run_id
     console.log(await executeRun(db, client, resumeId));
   } else {
-    console.log("Worker started. Waiting for pending runs.");
+    const concurrency = Number(Bun.env.WORKER_CONCURRENCY ?? "1");
+    if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
+      throw new Error("WORKER_CONCURRENCY must be a positive integer.");
+    }
 
-    while (!stopping) {
-      const [run] = await db<{ run_id: string }[]>`
-        UPDATE "agent-worker".runs
-        SET status = 'running', error = NULL
-        WHERE status = 'pending'
-          AND run_id = (
-            SELECT run_id
-            FROM "agent-worker".runs
-            WHERE status = 'pending'
-            ORDER BY created_at, run_id
-            LIMIT 1
-          )
-        RETURNING run_id
-      `;
-      if (!run) {
-        await Bun.sleep(idlePollMs);
-        continue;
-      }
+    console.log(`Worker started with ${concurrency} polling slot(s).`);
 
-      console.log(`Running ${run.run_id}`);
-      try {
-        const answer = await executeRun(db, client, run.run_id);
-        console.log(`Completed ${run.run_id}\n${answer}`);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.error(`Run ${run.run_id} failed. ${message}`);
+    // Each loop handles one run at a time. The other loops can advance while it awaits I/O.
+    // Multiple slots are multiple polling loops running. Each polling loop handles one run at a time.
+    async function runSlot() {
+      while (!stopping) {
+        const [run] = await db<{ run_id: string }[]>`
+          UPDATE "agent-worker".runs
+          SET status = 'running', error = NULL
+          WHERE status = 'pending'
+            AND run_id = (
+              SELECT run_id
+              FROM "agent-worker".runs
+              WHERE status = 'pending'
+              ORDER BY created_at, run_id
+              LIMIT 1
+            )
+          RETURNING run_id
+        `;
+        if (!run) {
+          await Bun.sleep(idlePollMs);
+          continue;
+        }
+
+        console.log(`Running ${run.run_id}`);
+        try {
+          const answer = await executeRun(db, client, run.run_id);
+          console.log(`Completed ${run.run_id}\n${answer}`);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          console.error(`Run ${run.run_id} failed. ${message}`);
+        }
       }
+    }
+
+    const slots = Array.from({ length: concurrency }, () => runSlot());
+    try {
+      await Promise.all(slots); // starts the loops, the loops keep running and claiming runs
+    } finally {
+      // A failed claim can reject Promise.all while another slot (loop) is still running.
+      stop();
+      await Promise.allSettled(slots);
     }
   }
 } catch (error) {

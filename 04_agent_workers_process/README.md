@@ -24,7 +24,7 @@ bun run agent "Use list_demo_tasks and summarize my demo workspace tasks."
 bun run agent "Which of those tasks involves a pull request?"
 ```
 
-The polling worker claims the oldest pending run. It finishes that run before claiming another. An idle worker checks again after one second. Press Ctrl+C to let it finish its current run and exit.
+The worker starts one polling loop by default. Set `WORKER_CONCURRENCY=2` in `.env` to allow two runs in flight in the same process. Each loop claims the oldest pending run and awaits its completion before claiming another. An idle loop checks again after one second. Press Ctrl+C to stop polling and let active runs finish before the worker exits.
 
 ## Chats
 
