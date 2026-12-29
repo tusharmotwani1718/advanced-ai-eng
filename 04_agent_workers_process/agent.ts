@@ -20,17 +20,17 @@ export async function createRun(
 ) {
   const runId = crypto.randomUUID();
 
-  await db.begin(async (tx) => {
+  return db.begin(async (tx) => {
     await tx`
       INSERT INTO "agent-worker".chats (chat_id)
       VALUES (${chatId})
       ON CONFLICT (chat_id) DO NOTHING
     `;
-    const [created] = await tx<{ run_id: string }[]>`
+    const [created] = await tx<{ run_id: string; chat_id: string; created_at: Date }[]>`
       INSERT INTO "agent-worker".runs (run_id, chat_id, model, model_turns)
       VALUES (${runId}, ${chatId}, ${model}, 0)
       ON CONFLICT (chat_id) WHERE status IN ('pending', 'running') DO NOTHING
-      RETURNING run_id
+      RETURNING run_id, chat_id, created_at
     `;
     if (!created) {
       throw new Error(`Chat "${chatId}" already has a pending or running run.`);
@@ -46,9 +46,9 @@ export async function createRun(
       role: "user",
       content: prompt,
     });
-  });
 
-  return runId;
+    return created;
+  });
 }
 
 export async function executeRun(

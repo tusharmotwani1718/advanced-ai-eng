@@ -14,8 +14,8 @@ try {
   }
 
   await using db = connectDatabase();
-  const runId = await createRun(db, prompt, Bun.env.OPENAI_MODEL?.trim() || undefined, chatId);
-  console.log(`Queued run ${runId}`);
+  const run = await createRun(db, prompt, Bun.env.OPENAI_MODEL?.trim() || undefined, chatId);
+  console.log(`Queued run ${run.run_id} | chat=${run.chat_id} | queued_at=${run.created_at.toISOString()}`);
 } catch (error) {
   console.error(error instanceof Error ? error.message : error);
   process.exitCode = 1;

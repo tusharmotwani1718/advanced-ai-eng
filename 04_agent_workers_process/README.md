@@ -26,6 +26,8 @@ bun run agent "Which of those tasks involves a pull request?"
 
 The worker starts one polling loop by default. Set `WORKER_CONCURRENCY=2` in `.env` to allow two runs in flight in the same process. Each loop claims the oldest pending run and awaits its completion before claiming another. An idle loop checks again after one second. Press Ctrl+C to stop polling and let active runs finish before the worker exits.
 
+Match `Queued`, `Running`, and `Completed` logs by chat and run ID. The worker reports `queue` (database creation to claim), `execution` (time spent in `executeRun()`), and `total` (their sum), all in milliseconds. The timestamps are in UTC.
+
 ## Chats
 
 Prompts without `--chat` use the `default` chat, which also contains all runs created before the chats migration. Pass a chat ID to start a separate conversation or continue an existing one. The first submission for a new ID creates its chat.

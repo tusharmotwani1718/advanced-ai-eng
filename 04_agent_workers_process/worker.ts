@@ -41,7 +41,9 @@ try {
     // Multiple slots are multiple polling loops running. Each polling loop handles one run at a time.
     async function runSlot() {
       while (!stopping) {
-        const [run] = await db<{ run_id: string }[]>`
+        const [run] = await db<
+          { run_id: string; chat_id: string; created_at: Date; claimed_at: Date }[]
+        >`
           UPDATE "agent-worker".runs
           SET status = 'running', error = NULL
           WHERE status = 'pending'
@@ -52,17 +54,24 @@ try {
               ORDER BY created_at, run_id
               LIMIT 1
             )
-          RETURNING run_id
+          RETURNING run_id, chat_id, created_at, clock_timestamp() AS claimed_at
         `;
         if (!run) {
           await Bun.sleep(idlePollMs);
           continue;
         }
 
-        console.log(`Running ${run.run_id}`);
+        // Use the database clock for queue wait and a monotonic timer for execution.
+        const queueMs = run.claimed_at.getTime() - run.created_at.getTime();
+        console.log(`Running ${run.run_id} | chat=${run.chat_id} | claimed_at=${run.claimed_at.toISOString()} | queue=${queueMs}ms`);
+        const started = performance.now();
         try {
           const answer = await executeRun(db, client, run.run_id);
-          console.log(`Completed ${run.run_id}\n${answer}`);
+          const executionMs = Math.round(performance.now() - started);
+          console.log(
+            `Completed ${run.run_id} | chat=${run.chat_id} | completed_at=${new Date().toISOString()}` +
+            ` | queue=${queueMs}ms | execution=${executionMs}ms | total=${queueMs + executionMs}ms\n${answer}`,
+          );
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           console.error(`Run ${run.run_id} failed. ${message}`);
