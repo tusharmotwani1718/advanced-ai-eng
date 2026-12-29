@@ -24,7 +24,7 @@ bun run agent "Use list_demo_tasks and summarize my demo workspace tasks."
 bun run agent "Which of those tasks involves a pull request?"
 ```
 
-The polling worker claims the oldest pending run with a single database update and finishes that run before claiming another. An idle worker checks again after one second. Press Ctrl+C to let it finish its current run and exit.
+The polling worker claims the oldest pending run. It finishes that run before claiming another. An idle worker checks again after one second. Press Ctrl+C to let it finish its current run and exit.
 
 ## Chats
 
@@ -36,7 +36,9 @@ bun run agent --chat workspace "Summarize my demo workspace tasks."
 bun run agent --chat shopping "Which product is a cable?"
 ```
 
-The executor loads earlier completed runs from the current run's chat in chronological order, then appends the current run's own steps. Manual resume reads the chat from the saved run ID. Until we add a per-chat scheduling policy, let a turn finish before submitting a dependent follow-up if you are running multiple workers.
+Postgres enforces one `pending` or `running` run per chat through a partial unique index. If a chat already has an active run, the CLI rejects the new prompt. You can submit to another chat while you wait.
+
+The executor loads earlier completed runs from the current run's chat in chronological order, then appends the current run's own steps. Manual resume reads the chat from the saved run ID. Retrying a `failed` run requires its chat to have no pending or running turn.
 
 ## Simulated shop
 

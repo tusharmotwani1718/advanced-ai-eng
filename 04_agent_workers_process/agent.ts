@@ -26,10 +26,16 @@ export async function createRun(
       VALUES (${chatId})
       ON CONFLICT (chat_id) DO NOTHING
     `;
-    await tx`
+    const [created] = await tx<{ run_id: string }[]>`
       INSERT INTO "agent-worker".runs (run_id, chat_id, model, model_turns)
       VALUES (${runId}, ${chatId}, ${model}, 0)
+      ON CONFLICT (chat_id) WHERE status IN ('pending', 'running') DO NOTHING
+      RETURNING run_id
     `;
+    if (!created) {
+      throw new Error(`Chat "${chatId}" already has a pending or running run.`);
+    }
+
     await appendStep(tx, runId, 0, {
       type: "message",
       role: "developer",
@@ -70,6 +76,19 @@ export async function executeRun(
       throw new Error(`Completed run ${runId} is missing its final output.`);
     }
     return run.final_output;
+  }
+
+  // The polling worker has already claimed its run. Manual resume can start a pending or failed run.
+  if (run.status !== "running") {
+    const [claimed] = await db<{ run_id: string }[]>`
+      UPDATE "agent-worker".runs
+      SET status = 'running', error = NULL
+      WHERE run_id = ${runId} AND status = ${run.status}
+      RETURNING run_id
+    `;
+    if (!claimed) {
+      throw new Error(`Cannot start run ${runId}. Its status changed.`);
+    }
   }
 
   try {
@@ -136,7 +155,7 @@ export async function executeRun(
     // In this single-tool-call loop, each saved call represents one non-final model turn.
     let modelTurns = run.model_turns ?? savedCalls.length;
 
-    if (run.status !== "running" || run.model_turns === null) {
+    if (run.model_turns === null) {
       await db`
         UPDATE "agent-worker".runs SET status = 'running', error = NULL, model_turns = ${modelTurns}
         WHERE run_id = ${runId}
