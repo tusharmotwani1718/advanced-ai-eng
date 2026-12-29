@@ -24,9 +24,19 @@ bun run agent "Use list_demo_tasks and summarize my demo workspace tasks."
 bun run agent "Which of those tasks involves a pull request?"
 ```
 
-Use one polling worker for this shared conversation. It claims the oldest pending run with a single database update and finishes that run before claiming another. An idle worker checks again after one second. Press Ctrl+C to let it finish its current run and exit.
+The polling worker claims the oldest pending run with a single database update and finishes that run before claiming another. An idle worker checks again after one second. Press Ctrl+C to let it finish its current run and exit.
 
-Each new prompt continues the same conversation. The agent reads the messages, tool calls, and tool results from completed runs in chronological order, then appends the new prompt. Limiting the history to completed runs keeps unfinished tool exchanges out of the next request. The saved developer instructions are sent once per request via `instructions`.
+## Chats
+
+Prompts without `--chat` use the `default` chat, which also contains all runs created before the chats migration. Pass a chat ID to start a separate conversation or continue an existing one. The first submission for a new ID creates its chat.
+
+```bash
+bun run agent --chat shopping "List the demo shop products."
+bun run agent --chat workspace "Summarize my demo workspace tasks."
+bun run agent --chat shopping "Which product is a cable?"
+```
+
+The executor loads earlier completed runs from the current run's chat in chronological order, then appends the current run's own steps. Manual resume reads the chat from the saved run ID. Until we add a per-chat scheduling policy, let a turn finish before submitting a dependent follow-up if you are running multiple workers.
 
 ## Simulated shop
 
@@ -69,7 +79,7 @@ A process crash between the two tool transactions can leave a row at `started` e
 Copy the run ID printed by the CLI and use it in the Supabase SQL editor. The hyphen in the schema name requires double quotes around `"agent-worker"`.
 
 ```sql
-SELECT status, model, model_turns, final_output, error
+SELECT chat_id, status, model, model_turns, final_output, error
 FROM "agent-worker".runs
 WHERE run_id = '<run-id>';
 

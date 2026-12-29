@@ -12,13 +12,23 @@ and simulated shop orders. Place a simulated order only when the user asks to or
 Tell the user the data is fictional and never claim to have accessed or changed live services.`;
 const maxModelRequests = 6;
 
-export async function createRun(db: SQL, prompt: string, model = "gpt-4.1-mini") {
+export async function createRun(
+  db: SQL,
+  prompt: string,
+  model = "gpt-4.1-mini",
+  chatId = "default",
+) {
   const runId = crypto.randomUUID();
 
   await db.begin(async (tx) => {
     await tx`
-      INSERT INTO "agent-worker".runs (run_id, model, model_turns)
-      VALUES (${runId}, ${model}, 0)
+      INSERT INTO "agent-worker".chats (chat_id)
+      VALUES (${chatId})
+      ON CONFLICT (chat_id) DO NOTHING
+    `;
+    await tx`
+      INSERT INTO "agent-worker".runs (run_id, chat_id, model, model_turns)
+      VALUES (${runId}, ${chatId}, ${model}, 0)
     `;
     await appendStep(tx, runId, 0, {
       type: "message",
@@ -115,6 +125,7 @@ export async function executeRun(
       JOIN "agent-worker".steps AS steps ON steps.run_id = earlier.run_id
       JOIN "agent-worker".runs AS current_run ON current_run.run_id = ${runId}
       WHERE earlier.status = 'completed'
+        AND earlier.chat_id = current_run.chat_id
         AND (earlier.created_at, earlier.run_id) < (current_run.created_at, current_run.run_id)
         AND steps.payload ->> 'role' IS DISTINCT FROM 'developer'
       ORDER BY earlier.created_at, earlier.run_id, steps.seq
