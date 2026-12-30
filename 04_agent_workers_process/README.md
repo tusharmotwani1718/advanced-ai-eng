@@ -24,9 +24,9 @@ bun run agent "Use list_demo_tasks and summarize my demo workspace tasks."
 bun run agent "Which of those tasks involves a pull request?"
 ```
 
-The worker starts one polling loop by default. Set `WORKER_CONCURRENCY=2` in `.env` to allow two runs in flight in the same process. Each loop claims the oldest pending run and awaits its completion before claiming another. An idle loop checks again after one second. Press Ctrl+C to stop polling and let active runs finish before the worker exits.
+The worker starts one polling loop by default. Set `WORKER_CONCURRENCY=2` in `.env` to allow two runs in flight in the same process. Each loop claims the oldest eligible run and awaits its completion before claiming another. An idle loop checks again after one second. Press Ctrl+C to stop polling and let active runs finish before the worker exits.
 
-Match `Queued`, `Running`, and `Completed` logs by chat and run ID. The worker reports `queue` (database creation to claim), `execution` (time spent in `executeRun()`), and `total` (their sum), all in milliseconds. The timestamps are in UTC.
+Match `Queued`, `Running`, and `Completed` logs by chat and run ID. The first claim reports `queue`, the time from creation to claim. A takeover reports `elapsed_before_reclaim`, which also includes the elapsed time during earlier attempts. `execution` measures the current attempt, and `total` adds it to the time before that attempt. All durations are in milliseconds, and timestamps are in UTC.
 
 ## Chats
 
@@ -40,7 +40,7 @@ bun run agent --chat shopping "Which product is a cable?"
 
 Postgres enforces one `pending` or `running` run per chat through a partial unique index. If a chat already has an active run, the CLI rejects the new prompt. You can submit to another chat while you wait.
 
-The executor loads earlier completed runs from the current run's chat in chronological order, then appends the current run's own steps. Manual resume reads the chat from the saved run ID. Retrying a `failed` run requires its chat to have no pending or running turn.
+The executor loads earlier completed runs from the current run's chat in chronological order, then appends the current run's own steps. Manual resume reads the chat from the saved run ID.
 
 ## Simulated shop
 
@@ -54,15 +54,23 @@ bun run agent "Place one simulated order for product ID 1."
 
 The agent saves the reconciliation key `run_id.call_id` before starting the order. The order insert commits separately from the agent's tool-result checkpoint. If the process stops between those commits, resume looks up the key and returns the original order ID. If a keyed order is missing, this exercise assumes the previous insert has settled and allows another attempt. The shop's unique key still limits each call to one order. An older call that started without a key pauses with an unknown outcome.
 
-## Resume an interrupted run
+## Leases and recovery
 
-A hard stop after a worker claims a run can leave it `running`. The polling worker picks up `pending` runs. To resume an interrupted run by ID, first stop the polling worker and wait for it to exit.
+Stop workers running older code before starting workers with migration `007`. Existing `running` rows without a lease become eligible for recovery by the new workers.
+
+Each claim lasts 30 seconds and increments the run's `fence_token`. One heartbeat every 10 seconds renews all active claims in a worker. It checks the worker ID, fence token, and deadline for each run. A late heartbeat cannot renew an expired claim. Postgres supplies the clock for both claims and renewals.
+
+The polling worker can claim a `pending` run or take over a `running` run whose lease has expired. It keeps the same run ID and resumes from saved checkpoints. The fence check and checkpoint writes share a short database transaction. If a stale attempt already sent a tool request, reconciliation and the shop's unique key still handle the external result.
+
+## Resume a run by ID
+
+Manual resume can claim a `pending` run or an expired `running` run. A run with a live lease stays with its current worker. A completed run returns its saved answer. `Failed` runs are terminal in this version.
 
 ```bash
 bun run worker --resume "RUN_ID_FROM_TERMINAL"
 ```
 
-The executor loads the original prompt, instructions, model, and saved steps. It matches saved calls and results by `call_id`. A missing result means the executor handles the saved call first, using the same tool-call row if it already exists. A saved result goes straight into the next model request. A completed run returns its saved final answer.
+The executor loads the original prompt, instructions, model, and saved steps. It matches saved calls and results by `call_id`. A missing result means the executor handles the saved call first, using the same tool-call row if it already exists. A saved result goes straight into the next model request.
 
 The read-only tools can repeat a call left at `started`. For runs created before the resume migration, the executor resumes from checkpoints it can verify and reports an error if the last saved model response could be incomplete.
 
@@ -76,14 +84,15 @@ The read-only tools can repeat a call left at `started`. For runs created before
 
 The agent uses `store: false` and sends the conversation history on each request. This keeps the conversation visible in Postgres and avoids relying on an OpenAI response ID for the next turn. The requests grow as the conversation gets longer. [OpenAI conversation state](https://developers.openai.com/api/docs/guides/conversation-state)
 
-A process crash between the two tool transactions can leave a row at `started` even if the tool returned. Postgres can commit the database records together, but it cannot include an external tool's side effect in that transaction. A stopped run can remain `running` until you resume it.
+A process crash between the two tool transactions can leave a row at `started` even if the tool returned. Postgres can commit the database records together, but it cannot include an external tool's side effect in that transaction. A stopped run stays `running` until a worker takes over its expired lease.
 
 ## Inspect a run
 
 Copy the run ID printed by the CLI and use it in the Supabase SQL editor. The hyphen in the schema name requires double quotes around `"agent-worker"`.
 
 ```sql
-SELECT chat_id, status, model, model_turns, final_output, error
+SELECT chat_id, status, worker_id, lease_expires_at, fence_token,
+       model, model_turns, final_output, error
 FROM "agent-worker".runs
 WHERE run_id = '<run-id>';
 

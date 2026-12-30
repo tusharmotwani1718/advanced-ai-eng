@@ -9,6 +9,7 @@ try {
     "004_order_reconciliation.sql",
     "005_chats.sql",
     "006_one_active_run_per_chat.sql",
+    "007_run_leases.sql",
   ]) {
     await db.file(`${import.meta.dir}/../migrations/${migration}`).simple();
     console.log(`Applied ${migration}.`);

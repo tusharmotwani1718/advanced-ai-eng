@@ -1,4 +1,5 @@
 import type { SQL } from "bun";
+import { verifyRunLeaseAndToken, LeaseLostError, type RunLease } from "./leases";
 import type {
   createOpenAIClient,
   FunctionCall,
@@ -54,44 +55,21 @@ export async function createRun(
 export async function executeRun(
   db: SQL,
   client: ReturnType<typeof createOpenAIClient>,
-  runId: string,
+  lease: RunLease,
+  signal: AbortSignal,
 ) {
-  const [run] = await db<
-    {
-      status: string;
-      model: string;
-      final_output: string | null;
-      model_turns: number | null;
-    }[]
-  >`
-    SELECT status, model, final_output, model_turns
-    FROM "agent-worker".runs
-    WHERE run_id = ${runId}
-  `;
-  if (!run) {
-    throw new Error(`Run ${runId} was not found.`);
-  }
-  if (run.status === "completed") {
-    if (run.final_output === null) {
-      throw new Error(`Completed run ${runId} is missing its final output.`);
-    }
-    return run.final_output;
-  }
-
-  // The polling worker has already claimed its run. Manual resume can start a pending or failed run.
-  if (run.status !== "running") {
-    const [claimed] = await db<{ run_id: string }[]>`
-      UPDATE "agent-worker".runs
-      SET status = 'running', error = NULL
-      WHERE run_id = ${runId} AND status = ${run.status}
-      RETURNING run_id
-    `;
-    if (!claimed) {
-      throw new Error(`Cannot start run ${runId}. Its status changed.`);
-    }
-  }
+  const runId = lease.run_id;
 
   try {
+    signal.throwIfAborted();
+    await verifyRunLeaseAndToken(db, lease);
+    const [run] = await db<{ model: string; model_turns: number | null }[]>`
+      SELECT model, model_turns FROM "agent-worker".runs WHERE run_id = ${runId}
+    `;
+    if (!run) {
+      throw new LeaseLostError(lease);
+    }
+
     const steps = await db<{ seq: number; payload: InputItem }[]>`
       SELECT seq, payload
       FROM "agent-worker".steps
@@ -156,20 +134,20 @@ export async function executeRun(
     let modelTurns = run.model_turns ?? savedCalls.length;
 
     if (run.model_turns === null) {
-      await db`
-        UPDATE "agent-worker".runs SET status = 'running', error = NULL, model_turns = ${modelTurns}
-        WHERE run_id = ${runId}
-      `;
+      await db.begin(async (tx) => {
+        await verifyRunLeaseAndToken(tx, lease);
+        await tx`
+          UPDATE "agent-worker".runs SET model_turns = ${modelTurns} WHERE run_id = ${runId}
+        `;
+      });
     }
 
     while (modelTurns < maxModelRequests) {
-      // pending calls are either pending tool calls from previous try of same run
-      // or pending calls are the tools to be called for function_call returned by the LLM in this try.
-
       // Resolve each pending call before the next model request.
       for (const call of pendingCalls) {
-        const output = await runToolCall(db, runId, call);
+        const output = await runToolCall(db, lease, call, signal);
         await db.begin(async (tx) => {
+          await verifyRunLeaseAndToken(tx, lease);
           await tx`
             UPDATE "agent-worker".tool_calls SET status = 'finished', result = ${output.output}::text::jsonb
             WHERE run_id = ${runId} AND call_id = ${call.call_id}
@@ -180,6 +158,8 @@ export async function executeRun(
         input.push(output);
       }
 
+      await verifyRunLeaseAndToken(db, lease);
+      signal.throwIfAborted();
       const response = await client.responses.create(
         {
           model: run.model,
@@ -189,7 +169,7 @@ export async function executeRun(
           store: false,
           parallel_tool_calls: false,
         },
-        { signal: AbortSignal.timeout(60_000) },
+        { signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]) },
       );
 
       if (response.status !== "completed") {
@@ -216,15 +196,18 @@ export async function executeRun(
         );
       }
 
-      // Add the complete plan steps in the same txn. The next attempt either see the whole plan from previous one or none of it.
+      // Commit the whole model turn under the same lock that validates ownership.
       await db.begin(async (tx) => {
+        await verifyRunLeaseAndToken(tx, lease);
         for (const [offset, item] of response.output.entries()) {
           await appendStep(tx, runId, nextSeq + offset, item);
         }
         await tx`
           UPDATE "agent-worker".runs
           SET model_turns = ${modelTurns + 1}, status = ${finalOutput === null ? "running" : "completed"},
-              final_output = ${finalOutput}
+              final_output = ${finalOutput},
+              worker_id = CASE WHEN ${finalOutput !== null} THEN NULL ELSE worker_id END,
+              lease_expires_at = CASE WHEN ${finalOutput !== null} THEN NULL ELSE lease_expires_at END
           WHERE run_id = ${runId}
         `;
       });
@@ -241,13 +224,25 @@ export async function executeRun(
 
     throw new Error(`Reached the limit of ${maxModelRequests} model turns.`);
   } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof LeaseLostError) {
+      throw error;
+    }
+
     const message = error instanceof Error ? error.message : String(error);
     try {
-      await db`
-        UPDATE "agent-worker".runs SET status = 'failed', error = ${message}
-        WHERE run_id = ${runId} AND status = 'running'
-      `;
+      await db.begin(async (tx) => {
+        await verifyRunLeaseAndToken(tx, lease);
+        await tx`
+          UPDATE "agent-worker".runs
+          SET status = 'failed', error = ${message}, worker_id = NULL, lease_expires_at = NULL
+          WHERE run_id = ${runId}
+        `;
+      });
     } catch (writeError) {
+      if (writeError instanceof LeaseLostError) {
+        throw writeError;
+      }
       console.error("Failed to record the run error.", writeError);
     }
     throw error;
@@ -284,9 +279,12 @@ async function findToolCall(db: SQL, runId: string, callId: string) {
 
 async function runToolCall(
   db: SQL,
-  runId: string,
+  lease: RunLease,
   call: FunctionCall,
+  signal: AbortSignal,
 ): Promise<FunctionCallOutput> {
+  signal.throwIfAborted();
+  const runId = lease.run_id;
   const existing = await findToolCall(db, runId, call.call_id);
   if (existing?.status === "failed") {
     throw new Error(
@@ -311,10 +309,13 @@ async function runToolCall(
     if (tool?.repeatability === "unsafeToRepeat") {
       reconciliationKey = `${runId}.${call.call_id}`;
     }
-    await db`
-      INSERT INTO "agent-worker".tool_calls (run_id, call_id, tool, args, reconciliation_key)
-      VALUES (${runId}, ${call.call_id}, ${call.name}, ${JSON.stringify(args)}::text::jsonb, ${reconciliationKey})
-    `;
+    await db.begin(async (tx) => {
+      await verifyRunLeaseAndToken(tx, lease);
+      await tx`
+        INSERT INTO "agent-worker".tool_calls (run_id, call_id, tool, args, reconciliation_key)
+        VALUES (${runId}, ${call.call_id}, ${call.name}, ${JSON.stringify(args)}::text::jsonb, ${reconciliationKey})
+      `;
+    });
   }
 
   const invocation = { db, runId, callId: call.call_id, args, reconciliationKey };
@@ -325,31 +326,27 @@ async function runToolCall(
 
     let reconciliation;
 
-    // function_call is present, and tool_call row also exists already with the status == "started", then only reconcile. If the tool_call row is not present and is being added now, then the tool is being called for the first time itself.
+    // An existing unsafe call may have reached the provider before the previous attempt stopped.
     if (
       existing?.status === "started" &&
       tool.repeatability === "unsafeToRepeat"
     ) {
+      await verifyRunLeaseAndToken(db, lease);
+      signal.throwIfAborted();
       reconciliation = await tool.reconcile(invocation);
       if (
         reconciliation.outcome !== "confirmedExecuted" &&
         reconciliation.outcome !== "confirmedNotExecuted"
       ) {
-        // unknown reconciliation output, let the human have a check or confirmation before proceeding further on this tool call
         throw new Error(
           `Outcome of tool call ${call.call_id} is unknown: ${reconciliation.reason}`,
         );
       }
     }
 
-    // if reconciliation found that the tool was executed before, the return the fetched output.
-    /*
-    otherwise: in both the cases:
-    1. reconciliation said tool was not executed
-    2. tool is being called for the first time: "tool_call" row is added now.
-
-    we can call the tool safely.
-    */
+    // Keep the tool call outside the database transaction, including the simulated shop write.
+    await verifyRunLeaseAndToken(db, lease);
+    signal.throwIfAborted();
     const result =
       reconciliation?.outcome === "confirmedExecuted"
         ? reconciliation.result
@@ -360,13 +357,20 @@ async function runToolCall(
       output: JSON.stringify(result),
     };
   } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof LeaseLostError) {
+      throw error;
+    }
     // Keep uncertain unsafe calls at started so the next resume reconciles again.
     if (tool?.repeatability === "safeToRepeat" || (!tool && !existing)) {
       const message = error instanceof Error ? error.message : String(error);
-      await db`
-        UPDATE "agent-worker".tool_calls SET status = 'failed', result = ${JSON.stringify({ error: message })}::text::jsonb
-        WHERE run_id = ${runId} AND call_id = ${call.call_id}
-      `;
+      await db.begin(async (tx) => {
+        await verifyRunLeaseAndToken(tx, lease);
+        await tx`
+          UPDATE "agent-worker".tool_calls SET status = 'failed', result = ${JSON.stringify({ error: message })}::text::jsonb
+          WHERE run_id = ${runId} AND call_id = ${call.call_id}
+        `;
+      });
     }
     throw error;
   }
